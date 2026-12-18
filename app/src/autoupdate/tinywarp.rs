@@ -280,7 +280,59 @@ fn exchange(first: &Path, second: &Path) -> Result<()> {
     Ok(())
 }
 
+fn finish_if_ready(
+    request_path: &Path,
+    pid: u32,
+    previous: &Path,
+    staged_dir: &Path,
+    version: &str,
+) -> Result<bool> {
+    match fs::read(request_path.with_extension("ready")) {
+        Ok(bytes) if bytes == pid.to_string().as_bytes() => {}
+        Ok(_) => return Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    }
+
+    // 清理失败不能把已就绪的安装标记为失败，也不能删除备份目录中的其他文件。
+    let mut result = format!("installed\n{version}\n");
+    let backup = previous.parent().context("缺少备份目录")?;
+    if let Err(err) = fs::remove_dir_all(previous).and_then(|()| fs::remove_dir(backup)) {
+        result.push_str(&format!("cleanup_error={} {err}\n", backup.display()));
+    }
+    if let Err(err) = fs::remove_dir_all(staged_dir) {
+        result.push_str(&format!("cleanup_error={} {err}\n", staged_dir.display()));
+    }
+    fs::write(request_path.with_extension("result"), result)?;
+    Ok(true)
+}
+
+fn checked_stage_dir(request_path: &Path, staged: &Path) -> Result<PathBuf> {
+    let update_id = request_path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("install-"))
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .context("无效更新请求名称")?;
+    let staged_dir = stage_dir(update_id);
+    ensure!(
+        staged == staged_dir.join("TinyWarp.app"),
+        "更新暂存路径不匹配"
+    );
+    trusted_path(&staged_dir)?;
+    Ok(staged_dir)
+}
+
 fn install(request: &InstallRequest, request_path: &Path) -> Result<()> {
+    let staged_dir = checked_stage_dir(request_path, &request.staged)?;
+    ensure!(
+        request
+            .bundle
+            .join("Contents/MacOS/warp-oss")
+            .canonicalize()?
+            == std::env::current_exe()?.canonicalize()?,
+        "更新目标与当前应用不匹配"
+    );
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -310,9 +362,8 @@ fn install(request: &InstallRequest, request_path: &Path) -> Result<()> {
         let parent = request.bundle.parent().context("应用父目录不存在")?;
         let backup = tempfile::Builder::new()
             .prefix(".tinywarp-previous-")
-            .tempdir_in(parent)?
-            .keep();
-        let previous = backup.join("TinyWarp.app");
+            .tempdir_in(parent)?;
+        let previous = backup.path().join("TinyWarp.app");
         checked(
             Command::new("/usr/bin/ditto")
                 .arg(&request.staged)
@@ -329,6 +380,7 @@ fn install(request: &InstallRequest, request_path: &Path) -> Result<()> {
         )?;
         journal.sync_all()?;
         exchange(&previous, &request.bundle)?;
+        let _ = backup.keep();
         Ok::<_, anyhow::Error>(previous)
     })();
     let previous = match preparation {
@@ -354,23 +406,20 @@ fn install(request: &InstallRequest, request_path: &Path) -> Result<()> {
         }
     };
     let deadline = Instant::now() + Duration::from_secs(60);
-    let acknowledgement = request_path.with_extension("ready");
     while Instant::now() < deadline {
-        if acknowledgement.exists() {
-            fs::write(
-                request_path.with_extension("result"),
-                format!(
-                    "installed\n{}\nbackup={}\n",
-                    request.version,
-                    previous.display()
-                ),
-            )?;
-            return Ok(());
-        }
         if child.try_wait()?.is_some() {
             exchange(&previous, &request.bundle)?;
             Command::new(request.bundle.join("Contents/MacOS/warp-oss")).spawn()?;
             anyhow::bail!("新应用启动失败，已回退应用包");
+        }
+        if finish_if_ready(
+            request_path,
+            child.id(),
+            &previous,
+            &staged_dir,
+            &request.version,
+        )? {
+            return Ok(());
         }
         std::thread::sleep(Duration::from_millis(200));
     }
